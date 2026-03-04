@@ -1,0 +1,174 @@
+# Kong Declarative Configuration (DB-less mode)
+# Kong acts as API Gateway — handles auth plugin, rate limiting,
+# IP restriction for Telegram webhooks, and routes to backend services.
+
+_format_version: "3.0"
+_transform: true
+
+# ─── SERVICES ─────────────────────────────────────────────────────────────────
+
+services:
+  - name: order-service
+    url: http://order-service:8080
+    connect_timeout: 5000
+    write_timeout: 30000
+    read_timeout: 30000
+
+  - name: billing-service
+    url: http://billing-service:8080
+    connect_timeout: 5000
+
+  - name: payment-service
+    url: http://payment-service:8080
+    connect_timeout: 5000
+    write_timeout: 60000  # payment operations can be slow
+
+  - name: notification-service
+    url: http://notification-service:8080
+
+  - name: bot-service
+    url: http://bot-service:8080
+
+  - name: audit-service
+    url: http://audit-service:8080
+
+  - name: calendar-service
+    url: http://calendar-service:8080
+
+# ─── ROUTES ───────────────────────────────────────────────────────────────────
+
+routes:
+  # Order routes
+  - name: orders-list-create
+    service: order-service
+    paths: ["/v1/orders"]
+    methods: [GET, POST]
+    strip_path: false
+
+  - name: orders-detail
+    service: order-service
+    paths: ["/v1/orders/"]
+    methods: [GET, PATCH, POST]
+    strip_path: false
+
+  # Billing routes
+  - name: invoices
+    service: billing-service
+    paths: ["/v1/invoices"]
+    methods: [GET, POST]
+    strip_path: false
+
+  # Payment routes
+  - name: payments
+    service: payment-service
+    paths: ["/v1/payments"]
+    methods: [GET, POST]
+    strip_path: false
+
+  # Calendar export
+  - name: store-calendar
+    service: calendar-service
+    paths: ["/v1/stores"]
+    methods: [GET]
+    strip_path: false
+
+  # Reports
+  - name: reports
+    service: order-service
+    paths: ["/v1/dashboard", "/v1/reports"]
+    methods: [GET]
+    strip_path: false
+
+  # Webhooks — no Firebase auth, provider-specific verification
+  - name: webhook-razorpay
+    service: payment-service
+    paths: ["/v1/webhooks/razorpay"]
+    methods: [POST]
+    strip_path: false
+
+  - name: webhook-billdesk
+    service: payment-service
+    paths: ["/v1/webhooks/billdesk"]
+    methods: [POST]
+    strip_path: false
+
+  - name: webhook-whatsapp
+    service: bot-service
+    paths: ["/v1/webhooks/whatsapp"]
+    methods: [GET, POST]
+    strip_path: false
+
+  - name: webhook-telegram
+    service: bot-service
+    paths: ["/v1/webhooks/telegram"]
+    methods: [POST]
+    strip_path: false
+
+# ─── PLUGINS ──────────────────────────────────────────────────────────────────
+
+plugins:
+  # ── Request ID: attach trace_id to every request ──────────────────
+  - name: correlation-id
+    config:
+      header_name: X-Trace-ID
+      generator: uuid
+      echo_downstream: true
+
+  # ── Rate limiting: Redis-backed sliding window ─────────────────────
+  - name: rate-limiting
+    config:
+      minute: 60
+      policy: redis
+      redis:
+        host: redis
+        port: 6379
+        timeout: 2000
+      limit_by: consumer
+      fault_tolerant: true   # fail open if Redis unavailable
+
+  # ── Global rate limit for anonymous requests ───────────────────────
+  - name: rate-limiting
+    route: webhook-razorpay   # Override: higher limit for webhooks
+    config:
+      minute: 300
+      policy: local
+
+  # ── IP restriction for Telegram webhook (Telegram IP ranges) ──────
+  - name: ip-restriction
+    route: webhook-telegram
+    config:
+      allow:
+        # Telegram's published IP ranges (as of 2024)
+        - 149.154.160.0/20
+        - 91.108.4.0/22
+        - 91.108.56.0/22
+        - 91.108.8.0/22
+        - 95.161.64.0/20
+
+  # ── CORS ──────────────────────────────────────────────────────────
+  - name: cors
+    config:
+      origins: ["*"]
+      methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+      headers: [Authorization, Content-Type, X-Trace-ID, Idempotency-Key]
+      max_age: 3600
+
+  # ── Request size limit ────────────────────────────────────────────
+  - name: request-size-limiting
+    config:
+      allowed_payload_size: 10  # MB
+
+  # ── Response compression ─────────────────────────────────────────
+  - name: response-transformer
+    config:
+      add:
+        headers:
+          - "X-Powered-By: LaundryOS"
+
+  # ── Prometheus metrics ────────────────────────────────────────────
+  - name: prometheus
+    config:
+      status_code_metrics: true
+      latency_metrics: true
+      bandwidth_metrics: true
+      upstream_health_metrics: true

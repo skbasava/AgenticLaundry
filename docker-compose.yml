@@ -1,0 +1,251 @@
+version: "3.9"
+
+# ─── LaundryOS v2 — Agentic Architecture ─────────────────────────────────────
+# Services: orchestrator + infra (postgres, redis, redpanda, kong)
+# Start: make up
+# Stop:  make down
+
+networks:
+  laundry:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  redpanda_data:
+
+services:
+
+  # ── Postgres ───────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: laundry_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: laundry_app
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-localdev}
+      POSTGRES_DB: laundryos
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./infrastructure/postgres/migrations:/migrations:ro
+      - ./infrastructure/postgres/seeds:/seeds:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - laundry
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U laundry_app -d laundryos"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Run migrations after postgres is healthy
+  migrate:
+    image: migrate/migrate:v4.17.0
+    container_name: laundry_migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - laundry
+    volumes:
+      - ./infrastructure/postgres/migrations:/migrations:ro
+    command: >
+      -path=/migrations
+      -database=postgres://laundry_app:${DB_PASSWORD:-localdev}@postgres:5432/laundryos?sslmode=disable
+      up
+    restart: on-failure
+
+  # ── Redis ──────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: laundry_redis
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD:-localdev} --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - laundry
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-localdev}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Redpanda (Kafka-compatible) ────────────────────────────────────
+  redpanda:
+    image: redpandadata/redpanda:v23.3.9
+    container_name: laundry_redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --schema-registry-addr 0.0.0.0:8081
+      - --pandaproxy-addr 0.0.0.0:8082
+      - --overprovisioned
+      - --smp 1
+      - --memory 512M
+      - --reserve-memory 0M
+      - --node-id 0
+      - --check=false
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    ports:
+      - "19092:19092"   # external Kafka
+      - "8081:8081"     # schema registry
+      - "8082:8082"     # HTTP proxy
+      - "9644:9644"     # admin API
+    networks:
+      - laundry
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Create topics after Redpanda is healthy
+  redpanda-init:
+    image: redpandadata/redpanda:v23.3.9
+    container_name: laundry_redpanda_init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - laundry
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      rpk --brokers=redpanda:9092 topic create laundry.public.orders --partitions 6 --replicas 1 || true
+      rpk --brokers=redpanda:9092 topic create laundry.public.invoices --partitions 6 --replicas 1 || true
+      rpk --brokers=redpanda:9092 topic create laundry.public.payment_transactions --partitions 6 --replicas 1 || true
+      rpk --brokers=redpanda:9092 topic create laundry.public.customers --partitions 3 --replicas 1 || true
+      rpk --brokers=redpanda:9092 topic create laundry.dlq.orchestrator --partitions 3 --replicas 1 || true
+      echo 'Topics created'
+      "
+    restart: on-failure
+
+  # ── Debezium (CDC connector) ───────────────────────────────────────
+  debezium:
+    image: debezium/connect:2.5
+    container_name: laundry_debezium
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: laundry-debezium
+      CONFIG_STORAGE_TOPIC: laundry.connect.configs
+      OFFSET_STORAGE_TOPIC: laundry.connect.offsets
+      STATUS_STORAGE_TOPIC: laundry.connect.status
+    ports:
+      - "8083:8083"
+    networks:
+      - laundry
+
+  # Register Debezium connector after it's up
+  debezium-init:
+    image: curlimages/curl:8.5.0
+    container_name: laundry_debezium_init
+    depends_on:
+      - debezium
+    networks:
+      - laundry
+    volumes:
+      - ./infrastructure/redpanda:/config:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      sleep 20
+      curl -s -X POST http://debezium:8083/connectors \
+        -H 'Content-Type: application/json' \
+        -d @/config/debezium-connector.json
+      echo 'Debezium connector registered'
+      "
+    restart: on-failure
+
+  # ── Kong API Gateway ───────────────────────────────────────────────
+  kong:
+    image: kong:3.6-ubuntu
+    container_name: laundry_kong
+    restart: unless-stopped
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /etc/kong/kong.yml
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: "0.0.0.0:8001"
+    volumes:
+      - ./infrastructure/kong/kong.yml:/etc/kong/kong.yml:ro
+    ports:
+      - "8000:8000"   # proxy (HTTP)
+      - "8443:8443"   # proxy (HTTPS)
+      - "8001:8001"   # admin API
+    networks:
+      - laundry
+    depends_on:
+      - orchestrator
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Orchestrator ───────────────────────────────────────────────────
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: laundry_orchestrator
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      ENV: ${ENV:-local}
+      HTTP_PORT: 8080
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: laundry_app
+      DB_PASSWORD: ${DB_PASSWORD:-localdev}
+      DB_NAME: laundryos
+      DB_SSLMODE: disable
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-localdev}
+      REDPANDA_BROKERS: redpanda:9092
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+      FIREBASE_CREDENTIALS_FILE: /secrets/firebase-sa.json
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-rzp_test_placeholder}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_WEBHOOK_VERIFY_TOKEN: ${WHATSAPP_WEBHOOK_VERIFY_TOKEN:-laundry_verify}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_WEBHOOK_URL: ${TELEGRAM_WEBHOOK_URL:-}
+    volumes:
+      - ./secrets:/secrets:ro
+    ports:
+      - "8080:8080"
+    networks:
+      - laundry
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

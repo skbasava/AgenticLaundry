@@ -1,0 +1,52 @@
+{
+  "name": "laundryos-postgres-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "debezium_cdc",
+    "database.password": "${file:/kafka/external-configuration/connector.properties:db.password}",
+    "database.dbname": "laundryos",
+    "database.server.name": "laundry",
+
+    "topic.prefix": "laundry",
+    "schema.include.list": "public",
+
+    "table.include.list": "public.orders,public.order_items,public.order_status_history,public.invoices,public.payment_transactions,public.customers,public.vendor_dispatches,public.debezium_heartbeat",
+
+    "publication.name": "laundryos_debezium",
+    "slot.name": "laundryos_slot",
+    "slot.drop.on.stop": "false",
+
+    "heartbeat.interval.ms": "30000",
+    "heartbeat.action.query": "INSERT INTO public.debezium_heartbeat(ts, connector) VALUES(NOW(), 'laundryos') ON CONFLICT DO NOTHING",
+
+    "transforms": "unwrap",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.add.fields": "table,lsn,txId,op,ts_ms",
+    "transforms.unwrap.add.headers": "db",
+    "transforms.unwrap.delete.handling.mode": "rewrite",
+    "transforms.unwrap.drop.tombstones": "false",
+
+    "key.converter": "io.confluent.kafka.serializers.KafkaAvroSerializer",
+    "key.converter.schema.registry.url": "http://redpanda:8081",
+    "value.converter": "io.confluent.kafka.serializers.KafkaAvroSerializer",
+    "value.converter.schema.registry.url": "http://redpanda:8081",
+
+    "decimal.handling.mode": "string",
+    "time.precision.mode": "connect",
+    "tombstones.on.delete": "true",
+
+    "max.batch.size": "1024",
+    "max.queue.size": "8192",
+    "poll.interval.ms": "500",
+
+    "errors.tolerance": "none",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "true",
+    "errors.deadletterqueue.topic.name": "laundry.dlq.debezium",
+    "errors.deadletterqueue.context.headers.enable": "true"
+  }
+}
